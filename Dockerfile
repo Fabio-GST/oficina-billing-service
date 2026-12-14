@@ -37,6 +37,9 @@ COPY --from=build --chown=node:node /app/build ./
 # Certificados das autoridades do RDS: a conexão com o PostgreSQL exige TLS e
 # o serviço valida o certificado do servidor (DB_SSL_CA no ConfigMap).
 ADD --chmod=644 https://truststore.pki.rds.amazonaws.com/global/global-bundle.pem /etc/ssl/rds/global-bundle.pem
+# O --chmod do ADD vale também para a pasta criada (fica sem permissão de
+# entrada): liberar a leitura para o usuário node.
+RUN chmod 755 /etc/ssl/rds
 
 # Processo sem privilégios (o usuário "node" já existe na imagem oficial).
 USER node
