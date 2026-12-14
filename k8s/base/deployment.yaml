@@ -1,0 +1,91 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: oficina-billing-service
+  labels:
+    app: oficina-billing-service
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: oficina-billing-service
+  template:
+    metadata:
+      labels:
+        app: oficina-billing-service
+    spec:
+      # Ao encerrar, o pod espera a rodada de consumo em curso terminar; o long
+      # polling da fila dura até 20 s, daí a folga sobre o padrão de 30 s.
+      terminationGracePeriodSeconds: 45
+      # As migrations rodam antes do serviço subir, com a mesma imagem e as
+      # mesmas credenciais. O Lucid trava a tabela de controle durante a
+      # execução, então réplicas subindo juntas não aplicam nada duas vezes.
+      initContainers:
+        - name: migrations
+          image: ghcr.io/fabio-gst/oficina-billing-service:latest
+          imagePullPolicy: IfNotPresent
+          command: ['node', 'ace', 'migration:run', '--force']
+          envFrom:
+            - configMapRef:
+                name: billing-config
+            - configMapRef:
+                name: billing-infra
+            - secretRef:
+                name: billing-secrets
+          env:
+            # O agente APM não precisa instrumentar a migração.
+            - name: NODE_OPTIONS
+              value: ''
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 300m
+              memory: 256Mi
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            allowPrivilegeEscalation: false
+      containers:
+        - name: servico
+          image: ghcr.io/fabio-gst/oficina-billing-service:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 3333
+          # Sem IRSA no Learner Lab, o SDK da AWS usa a role do nó (LabRole)
+          # para acessar SQS e SNS.
+          envFrom:
+            - configMapRef:
+                name: billing-config
+            - configMapRef:
+                name: billing-infra
+            - secretRef:
+                name: billing-secrets
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 3
+          resources:
+            requests:
+              cpu: 100m
+              memory: 192Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000 # usuário "node" da imagem base (UID numérico p/ o kubelet validar)
+            allowPrivilegeEscalation: false

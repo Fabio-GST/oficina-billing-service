@@ -1,0 +1,25 @@
+# Configuração não sensível. O que depende da infraestrutura do ambiente
+# (fila, tópico e URL pública) vem do ConfigMap `billing-infra`, que o pipeline
+# de deploy monta a partir do SSM; os segredos (banco, Mercado Pago, JWT) vêm
+# do Secret `billing-secrets`.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: billing-config
+data:
+  TZ: 'UTC'
+  NODE_ENV: 'production'
+  HOST: '0.0.0.0'
+  PORT: '3333'
+  LOG_LEVEL: 'info'
+  AWS_REGION: 'us-east-1'
+  DB_CONNECTION: 'pg'
+  # Bundle de CAs do RDS, embutido na imagem: a conexão exige TLS validado.
+  DB_SSL_CA: '/etc/ssl/rds/global-bundle.pem'
+  # Prazos do negócio (ADR 0011): decisão do cliente e pagamento.
+  PRAZO_APROVACAO_HORAS: '168'
+  PRAZO_PAGAMENTO_HORAS: '24'
+  TENTATIVAS_DE_PAGAMENTO: '3'
+  MENSAGERIA_DRIVER: 'aws'
+  NODE_OPTIONS: '-r newrelic --import newrelic/esm-loader.mjs'
+  NEW_RELIC_APP_NAME: 'oficina-billing-service'

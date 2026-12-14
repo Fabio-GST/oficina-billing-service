@@ -1,0 +1,8 @@
+# Copie para backend.hcl e ajuste o bucket (o mesmo dos outros repositórios).
+# Uso: terraform init -backend-config=backend.hcl
+# Troque "hml" por "prod" na chave para o ambiente de produção.
+bucket         = "oficina-terraform-state-<SEU-SUFIXO>"
+key            = "oficina-billing-service/hml.tfstate"
+region         = "us-east-1"
+dynamodb_table = "oficina-terraform-lock"
+encrypt        = true
