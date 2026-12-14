@@ -99,7 +99,7 @@ export default class ProvedorDeModulos {
   async ready() {
     if (this.app.getEnvironment() !== 'web') return
     const { default: env } = await import('#start/env')
-    const { default: logger } = await import('@adonisjs/core/services/logger')
+    const logger = await this.app.container.make('logger')
     const c = this.app.container
 
     const aoFalhar = (nome: string, erro: unknown) =>
