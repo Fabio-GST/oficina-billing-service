@@ -166,6 +166,7 @@ jobs:
             echo "namespace=$NAMESPACE"
             echo "gateway=$GATEWAY"
             echo "fila=$(ler "/oficina/${AMBIENTE}/billing/fila-url")"
+            echo "dlq=$(ler "/oficina/${AMBIENTE}/billing/dlq-url")"
             echo "topico=$(ler "/oficina/${AMBIENTE}/eventos/topico-arn")"
             echo "segredo_db=$(ler "/oficina/${AMBIENTE}/billing/db/secret-name")"
           } >> "$GITHUB_OUTPUT"
@@ -189,6 +190,7 @@ jobs:
           kubectl -n "$NAMESPACE" create configmap billing-infra \
             --from-literal=URL_PUBLICA="${URL_PUBLICA}" \
             --from-literal=SQS_FILA_URL="${{ steps.infra.outputs.fila }}" \
+            --from-literal=SQS_DLQ_URL="${{ steps.infra.outputs.dlq }}" \
             --from-literal=SNS_TOPICO_ARN="${{ steps.infra.outputs.topico }}" \
             --dry-run=client -o yaml | kubectl apply -f -
 

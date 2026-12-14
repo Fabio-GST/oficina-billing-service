@@ -1,6 +1,6 @@
 /** Nomes dos eventos de negócio enviados à plataforma de observabilidade (RFC 0004). */
 export type NomeEventoDeTelemetria =
-  'OrdemServicoCriada' | 'OrdemServicoMudouStatus' | 'IntegracaoFalhou'
+  'OrdemServicoCriada' | 'OrdemServicoMudouStatus' | 'IntegracaoFalhou' | 'FilaDeMensagens'
 
 /** Integrações externas cujas falhas são contabilizadas no painel. */
 export type IntegracaoExterna = 'email' | 'webhook'

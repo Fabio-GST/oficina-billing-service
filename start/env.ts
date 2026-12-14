@@ -61,6 +61,7 @@ export default await Env.create(new URL('../', import.meta.url), {
   MENSAGERIA_DRIVER: Env.schema.enum.optional(['aws', 'memoria'] as const),
   SNS_TOPICO_ARN: Env.schema.string.optional(),
   SQS_FILA_URL: Env.schema.string.optional(),
+  SQS_DLQ_URL: Env.schema.string.optional(),
   AWS_REGION: Env.schema.string.optional(),
 
   /*

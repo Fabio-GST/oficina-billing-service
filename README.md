@@ -191,6 +191,7 @@ npm run dev               # http://localhost:3335/billing/docs
 | `DB_CONNECTION` · `DB_HOST` · `DB_PORT` · `DB_USER` · `DB_PASSWORD` · `DB_DATABASE` | PostgreSQL (`pg`) ou `sqlite` em memória |
 | `DB_SSL_CA` | Caminho do bundle de CAs; definido, a conexão usa TLS validado |
 | `MENSAGERIA_DRIVER` · `SNS_TOPICO_ARN` · `SQS_FILA_URL` | `memoria` (padrão) ou `aws` |
+| `SQS_DLQ_URL` | DLQ do serviço, medida para a telemetria (opcional) |
 | `URL_PUBLICA` | Endereço HTTPS público do serviço (webhook e links) |
 | `MERCADO_PAGO_ACCESS_TOKEN` | Credencial do Mercado Pago; vazio usa o gateway simulado |
 | `MERCADO_PAGO_WEBHOOK_SEGREDO` | Chave secreta da assinatura dos webhooks |
@@ -274,3 +275,10 @@ Mesma stack da Fase 3 (New Relic): logs JSON com `x-request-id`, APM e o agente 
 `NODE_OPTIONS`. O contexto do trace viaja como atributo das mensagens no SNS/SQS e é retomado no
 consumidor, então uma Saga aparece como um único trace distribuído entre os três serviços. Falhas ao
 criar cobrança ou estornar são registradas em log com o id do pagamento.
+
+A cada minuto, o laço `filas` mede a fila do serviço e a sua DLQ (`GetQueueAttributes`) e registra
+o evento `FilaDeMensagens { servico: 'billing', fila, visiveis, emProcessamento }`. O dashboard e
+os alertas de **mensagens na DLQ** e **fila acumulando** ficam no repositório `oficina-api`
+([`docs/observabilidade`](https://github.com/Fabio-GST/oficina-api/tree/homolog/docs/observabilidade)).
+A URL da DLQ chega pelo ConfigMap `oficina-infra` (`SQS_DLQ_URL`, lida do SSM pelo CD); a DLQ
+também tem um alarme do CloudWatch criado pelo Terraform deste repositório.
