@@ -1,0 +1,19 @@
+# Roteia `/billing/*` para este serviço, sem reescrita: o serviço já responde
+# sob esse prefixo. Não define `ingressClassName` de propósito — cada namespace
+# tem o seu Traefik (repo oficina-infra-k8s), que só atende os Ingress do
+# próprio namespace que não declaram classe.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: oficina-billing-service
+spec:
+  rules:
+    - http:
+        paths:
+          - path: /billing
+            pathType: Prefix
+            backend:
+              service:
+                name: oficina-billing-service
+                port:
+                  name: http

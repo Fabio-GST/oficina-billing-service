@@ -1,0 +1,148 @@
+# Integração Contínua: lint, typecheck, testes (unitários, integração, HTTP e
+# o fluxo da Saga), cobertura com análise no SonarCloud, build e validação da
+# infraestrutura a cada PR/push. É o conjunto de checks exigido para o merge
+# nas branches protegidas.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [homolog, main]
+
+permissions:
+  contents: read
+
+jobs:
+  qualidade:
+    name: Lint, testes, cobertura e build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # histórico completo: o Sonar atribui o código novo pelo blame
+
+      - name: Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Instalar dependências
+        run: npm ci
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      # test:ci chama o entrypoint do Japa diretamente — o wrapper `node ace
+      # test` retorna exit code errado em alguns ambientes. Os testes usam o
+      # armazém e a mensageria em memória (.env.test), sem serviços externos.
+      - name: Testes (unit + integration + functional)
+        run: npm run test:ci
+
+      # Gera coverage/lcov.info e falha se a cobertura de linha ficar abaixo do
+      # gate do script (ver scripts/gerar-cobertura.mjs).
+      - name: Cobertura
+        run: npm run coverage:sonar
+
+      - name: Publicar relatório de cobertura
+        uses: actions/upload-artifact@v4
+        with:
+          name: cobertura-lcov
+          path: coverage/lcov.info
+          if-no-files-found: error
+
+      # Análise estática e Quality Gate no SonarCloud. Precisa do secret
+      # SONAR_TOKEN e das variables SONAR_ORGANIZATION e SONAR_PROJECT_KEY
+      # (ver README). PRs de forks não recebem secrets e pulam a análise.
+      - name: Decidir análise do SonarCloud
+        id: sonar
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+        run: |
+          if [ -n "$SONAR_TOKEN" ]; then
+            echo "analisar=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "analisar=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::SONAR_TOKEN ausente: análise do SonarCloud não executada"
+          fi
+
+      - name: SonarCloud
+        if: steps.sonar.outputs.analisar == 'true'
+        uses: SonarSource/sonarqube-scan-action@v5
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: https://sonarcloud.io
+        with:
+          args: >
+            -Dsonar.organization=${{ vars.SONAR_ORGANIZATION }}
+            -Dsonar.projectKey=${{ vars.SONAR_PROJECT_KEY }}
+            -Dsonar.qualitygate.wait=true
+
+      - name: Build da aplicação
+        run: npm run build
+
+      - name: Configurar Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build da imagem Docker (sem push)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          tags: oficina-billing-service:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  manifestos:
+    name: Validar manifestos Kubernetes (Kustomize)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configurar kubectl
+        uses: azure/setup-kubectl@v4
+
+      - name: Renderizar overlays hml e prod
+        run: |
+          for amb in hml prod; do
+            echo "== overlays/$amb"
+            kubectl kustomize "k8s/overlays/$amb" > "/tmp/$amb.yaml"
+            grep -q "namespace: oficina-$amb" "/tmp/$amb.yaml"
+            grep -q "kind: Ingress" "/tmp/$amb.yaml"
+            # O Traefik de cada namespace só atende Ingress sem classe declarada.
+            if grep -q "ingressClassName" "/tmp/$amb.yaml"; then
+              echo "::error::o Ingress não deve definir ingressClassName"
+              exit 1
+            fi
+          done
+
+  terraform:
+    name: Validar Terraform
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: terraform
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: '1.9.8'
+
+      - name: terraform fmt
+        run: terraform fmt -check -recursive -diff
+
+      - name: terraform init (sem backend)
+        run: terraform init -backend=false -input=false
+
+      - name: terraform validate
+        run: terraform validate -no-color

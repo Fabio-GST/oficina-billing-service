@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: billing-config
+data:
+  LOG_LEVEL: 'info'
+  NEW_RELIC_APP_NAME: 'oficina-billing-service-prod'

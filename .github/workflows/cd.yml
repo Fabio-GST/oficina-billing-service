@@ -1,0 +1,287 @@
+# Entrega Contínua no EKS (AWS Academy Learner Lab).
+#
+#   push em `homolog` → ambiente hml  → namespace oficina-hml
+#   push em `main`    → ambiente prod → namespace oficina-prod
+#
+# 1. Imagem: build e push no GHCR (tags: SHA do commit + hml|prod + latest em prod).
+# 2. Infra: `terraform apply` do RDS PostgreSQL do serviço, da fila SQS + DLQ
+#    e da assinatura no tópico SNS do ambiente (state próprio por ambiente).
+# 3. Deploy: kubeconfig do cluster (nome no SSM) → ConfigMap `billing-infra`
+#    (fila, tópico e URL pública lidos do SSM) → Secret (credenciais do banco
+#    do Secrets Manager + segredos do GitHub) → `kustomize build | kubectl
+#    apply` (as migrations rodam no initContainer) → rollout → smoke test pelo
+#    API Gateway.
+#
+# Sem IAM próprio no Learner Lab não há OIDC nem IRSA: o pipeline usa as
+# credenciais temporárias do lab (secrets do GitHub, expiram a cada sessão) e
+# os pods usam a role do nó para falar com SQS e SNS.
+#
+# Depende do repo oficina-infra-k8s já aplicado (cluster, namespace, Traefik,
+# tópico SNS e parâmetros no SSM).
+name: CD
+
+on:
+  push:
+    branches: [homolog, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: cd-${{ github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-1
+  TF_IN_AUTOMATION: 'true'
+  # minúsculas: tags Docker não aceitam maiúsculas do repository_owner
+  IMAGEM: ghcr.io/fabio-gst/oficina-billing-service
+  AMBIENTE: ${{ github.ref_name == 'main' && 'prod' || 'hml' }}
+
+jobs:
+  imagem:
+    name: Build e push da imagem
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ github.sha }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Driver docker-container: necessário para o cache de camadas no GHA.
+      - name: Configurar Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login no GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Metadados da imagem
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGEM }}
+          tags: |
+            type=sha,format=long,prefix=
+            type=raw,value=${{ env.AMBIENTE }}
+            type=raw,value=latest,enable=${{ github.ref_name == 'main' }}
+
+      - name: Build e push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  infra:
+    name: Infra do serviço (${{ github.ref_name == 'main' && 'prod' || 'hml' }})
+    runs-on: ubuntu-latest
+    environment: ${{ github.ref_name == 'main' && 'prod' || 'hml' }}
+    defaults:
+      run:
+        working-directory: terraform
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: '1.9.8'
+          terraform_wrapper: false
+
+      - name: Credenciais AWS (Learner Lab)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-region: ${{ env.AWS_REGION }}
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+
+      - name: Verificar sessão do lab
+        run: aws sts get-caller-identity
+
+      - name: terraform init
+        run: |
+          terraform init -input=false \
+            -backend-config="bucket=${{ vars.TF_STATE_BUCKET }}" \
+            -backend-config="key=oficina-billing-service/${AMBIENTE}.tfstate" \
+            -backend-config="region=${AWS_REGION}" \
+            -backend-config="dynamodb_table=${{ vars.TF_LOCK_TABLE }}" \
+            -backend-config="encrypt=true"
+
+      - name: terraform apply
+        run: terraform apply -input=false -auto-approve -var="ambiente=${AMBIENTE}"
+
+      - name: Resumo
+        run: |
+          {
+            echo "## Infra do Billing Service (${AMBIENTE})"
+            echo
+            echo '```'
+            terraform output -no-color
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    name: Deploy no EKS (${{ github.ref_name == 'main' && 'prod' || 'hml' }})
+    needs: [imagem, infra]
+    runs-on: ubuntu-latest
+    environment: ${{ github.ref_name == 'main' && 'prod' || 'hml' }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Credenciais AWS (Learner Lab)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-region: ${{ env.AWS_REGION }}
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+
+      - name: Configurar kubectl
+        uses: azure/setup-kubectl@v4
+
+      - name: Descobrir a infraestrutura (SSM)
+        id: infra
+        run: |
+          set -euo pipefail
+          ler() { aws ssm get-parameter --name "$1" --query Parameter.Value --output text; }
+          CLUSTER=$(ler /oficina/eks/nome)
+          NAMESPACE=$(ler "/oficina/${AMBIENTE}/namespace" 2>/dev/null || echo "oficina-${AMBIENTE}")
+          GATEWAY=$(ler "/oficina/${AMBIENTE}/gateway/url" 2>/dev/null || true)
+          {
+            echo "cluster=$CLUSTER"
+            echo "namespace=$NAMESPACE"
+            echo "gateway=$GATEWAY"
+            echo "fila=$(ler "/oficina/${AMBIENTE}/billing/fila-url")"
+            echo "dlq=$(ler "/oficina/${AMBIENTE}/billing/dlq-url")"
+            echo "topico=$(ler "/oficina/${AMBIENTE}/eventos/topico-arn")"
+            echo "segredo_db=$(ler "/oficina/${AMBIENTE}/billing/db/secret-name")"
+          } >> "$GITHUB_OUTPUT"
+          echo "Cluster: $CLUSTER | Namespace: $NAMESPACE | Gateway: ${GATEWAY:-<ainda não criado>}"
+
+      - name: kubeconfig do EKS
+        run: |
+          aws eks update-kubeconfig --region "$AWS_REGION" --name "${{ steps.infra.outputs.cluster }}"
+          kubectl get namespace "${{ steps.infra.outputs.namespace }}"
+
+      # URL_PUBLICA é o endereço pelo qual o Mercado Pago chama o webhook (tem
+      # de ser HTTPS): por padrão o API Gateway do ambiente; a variable
+      # URL_PUBLICA do environment sobrepõe (domínio próprio, por exemplo).
+      - name: ConfigMap da infraestrutura do ambiente
+        env:
+          NAMESPACE: ${{ steps.infra.outputs.namespace }}
+          URL_PUBLICA: ${{ vars.URL_PUBLICA || steps.infra.outputs.gateway }}
+        run: |
+          set -euo pipefail
+          test -n "$URL_PUBLICA" || echo "::warning::sem API Gateway nem variable URL_PUBLICA: o Mercado Pago não terá onde notificar os pagamentos"
+          kubectl -n "$NAMESPACE" create configmap billing-infra \
+            --from-literal=URL_PUBLICA="${URL_PUBLICA}" \
+            --from-literal=SQS_FILA_URL="${{ steps.infra.outputs.fila }}" \
+            --from-literal=SQS_DLQ_URL="${{ steps.infra.outputs.dlq }}" \
+            --from-literal=SNS_TOPICO_ARN="${{ steps.infra.outputs.topico }}" \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+      # Sem IRSA/External Secrets no Learner Lab, o pipeline leva os segredos ao
+      # cluster a partir dos secrets do GitHub (environment hml/prod).
+      # JWT_SECRET deve ser o MESMO do OS Service, que emite os tokens.
+      # MERCADO_PAGO_ACCESS_TOKEN vazio = só o gateway simulado (sem cobrança
+      # real). SIMULACAO_DE_PAGAMENTO_SEGREDO habilita a rota de simulação e só
+      # deve existir no environment hml. NEW_RELIC_LICENSE_KEY é opcional.
+      # As credenciais do banco vêm do Secrets Manager (criadas pelo Terraform).
+      - name: Secret da aplicação
+        env:
+          NAMESPACE: ${{ steps.infra.outputs.namespace }}
+          SEGREDO_DB: ${{ steps.infra.outputs.segredo_db }}
+          APP_KEY: ${{ secrets.APP_KEY }}
+          JWT_SECRET: ${{ secrets.JWT_SECRET }}
+          MERCADO_PAGO_ACCESS_TOKEN: ${{ secrets.MERCADO_PAGO_ACCESS_TOKEN }}
+          MERCADO_PAGO_WEBHOOK_SEGREDO: ${{ secrets.MERCADO_PAGO_WEBHOOK_SEGREDO }}
+          SIMULACAO_DE_PAGAMENTO_SEGREDO: ${{ secrets.SIMULACAO_DE_PAGAMENTO_SEGREDO }}
+          NEW_RELIC_LICENSE_KEY: ${{ secrets.NEW_RELIC_LICENSE_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$APP_KEY" || { echo "::error::secret APP_KEY ausente no environment ${AMBIENTE}"; exit 1; }
+          test -n "$JWT_SECRET" || { echo "::error::secret JWT_SECRET ausente no environment ${AMBIENTE}"; exit 1; }
+          test -n "$MERCADO_PAGO_WEBHOOK_SEGREDO" || { echo "::error::secret MERCADO_PAGO_WEBHOOK_SEGREDO ausente no environment ${AMBIENTE}"; exit 1; }
+          test -n "$MERCADO_PAGO_ACCESS_TOKEN" || echo "::warning::MERCADO_PAGO_ACCESS_TOKEN ausente: cobranças pelo gateway simulado"
+          if [ "$AMBIENTE" = "prod" ] && [ -n "$SIMULACAO_DE_PAGAMENTO_SEGREDO" ]; then
+            echo "::error::SIMULACAO_DE_PAGAMENTO_SEGREDO não pode existir em prod"; exit 1
+          fi
+          test -n "$NEW_RELIC_LICENSE_KEY" || echo "::warning::secret NEW_RELIC_LICENSE_KEY ausente no environment ${AMBIENTE}: agente New Relic desligado"
+
+          DB=$(aws secretsmanager get-secret-value --secret-id "$SEGREDO_DB" --query SecretString --output text)
+          campo() { echo "$DB" | jq -r --arg c "$1" '.[$c]'; }
+          DB_PASSWORD=$(campo DB_PASSWORD)
+          echo "::add-mask::$DB_PASSWORD"
+
+          kubectl -n "$NAMESPACE" create secret generic billing-secrets \
+            --from-literal=APP_KEY="$APP_KEY" \
+            --from-literal=JWT_SECRET="$JWT_SECRET" \
+            --from-literal=DB_HOST="$(campo DB_HOST)" \
+            --from-literal=DB_PORT="$(campo DB_PORT)" \
+            --from-literal=DB_DATABASE="$(campo DB_DATABASE)" \
+            --from-literal=DB_USER="$(campo DB_USER)" \
+            --from-literal=DB_PASSWORD="$DB_PASSWORD" \
+            --from-literal=MERCADO_PAGO_ACCESS_TOKEN="${MERCADO_PAGO_ACCESS_TOKEN}" \
+            --from-literal=MERCADO_PAGO_WEBHOOK_SEGREDO="$MERCADO_PAGO_WEBHOOK_SEGREDO" \
+            --from-literal=SIMULACAO_DE_PAGAMENTO_SEGREDO="${SIMULACAO_DE_PAGAMENTO_SEGREDO}" \
+            --from-literal=NEW_RELIC_LICENSE_KEY="${NEW_RELIC_LICENSE_KEY}" \
+            --dry-run=client -o yaml | kubectl apply -f -
+
+      - name: Apontar o overlay para a imagem publicada
+        run: |
+          sed -i "s|newTag: ${AMBIENTE}$|newTag: ${{ needs.imagem.outputs.tag }}|" "k8s/overlays/${AMBIENTE}/kustomization.yaml"
+          grep -n "newTag" "k8s/overlays/${AMBIENTE}/kustomization.yaml"
+
+      - name: kustomize build | kubectl apply
+        run: kubectl kustomize "k8s/overlays/${AMBIENTE}" | kubectl apply -f -
+
+      - name: Aguardar o rollout
+        env:
+          NAMESPACE: ${{ steps.infra.outputs.namespace }}
+        run: |
+          if ! kubectl -n "$NAMESPACE" rollout status deployment/oficina-billing-service --timeout=300s; then
+            echo "::error::Rollout falhou"
+            kubectl -n "$NAMESPACE" get pods -l app=oficina-billing-service
+            kubectl -n "$NAMESPACE" logs deployment/oficina-billing-service -c migrations --tail=50 || true
+            kubectl -n "$NAMESPACE" logs deployment/oficina-billing-service --tail=100 || true
+            exit 1
+          fi
+          kubectl -n "$NAMESPACE" get ingress,svc oficina-billing-service -o wide
+
+      # `/billing` é público (aponta para a documentação) e atravessa o caminho
+      # completo: API Gateway → NLB → Traefik → Service → pod.
+      - name: Smoke test pelo API Gateway
+        if: steps.infra.outputs.gateway != ''
+        run: |
+          URL="${{ steps.infra.outputs.gateway }}/billing"
+          for i in $(seq 1 12); do
+            if curl -fsS --max-time 10 "$URL" && echo; then exit 0; fi
+            echo "gateway ainda não responde (tentativa $i/12)…"; sleep 10
+          done
+          echo "::error::$URL não respondeu 200"
+          exit 1
+
+      - name: Resumo
+        run: |
+          {
+            echo "## Deploy ${AMBIENTE}"
+            echo
+            echo "- Imagem: \`${IMAGEM}:${{ needs.imagem.outputs.tag }}\`"
+            echo "- Cluster: \`${{ steps.infra.outputs.cluster }}\` · Namespace: \`${{ steps.infra.outputs.namespace }}\`"
+            echo "- Banco: segredo \`${{ steps.infra.outputs.segredo_db }}\`"
+            echo "- Gateway: ${{ steps.infra.outputs.gateway || '_ainda não criado (repo oficina-infra-k8s, HABILITAR_GATEWAY)_' }}"
+          } >> "$GITHUB_STEP_SUMMARY"

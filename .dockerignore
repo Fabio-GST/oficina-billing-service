@@ -1,0 +1,12 @@
+node_modules
+build
+tmp
+.env
+.git
+.github
+*.md
+coverage
+build-cov
+terraform
+k8s
+swagger.yml
