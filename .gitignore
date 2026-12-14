@@ -1,0 +1,45 @@
+# Dependencies and AdonisJS build
+node_modules
+build
+build-cov
+tmp
+
+# Test coverage
+coverage
+.nyc_output
+
+# SonarQube scanner
+.scannerwork
+
+# Secrets
+.env
+.env.local
+.env.production.local
+.env.development.local
+
+# Frontend assets compiled code
+public/assets
+
+# Build tools specific
+npm-debug.log
+yarn-error.log
+
+# Editors specific
+.fleet
+.idea
+.vscode
+
+# Platform specific
+.DS_Store
+
+# Terraform
+.terraform
+*.tfstate
+*.tfstate.*
+backend.hcl
+*.tfvars
+!*.tfvars.example
+
+# Especificação OpenAPI gerada no build (npm run docs:gerar)
+swagger.json
+swagger.yml
