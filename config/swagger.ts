@@ -8,7 +8,7 @@ import url from 'node:url'
 const descricaoLinguagemUbiqua = `
 **Billing Service** da oficina mecânica: orçamento, aprovação pelo cliente, cobrança e pagamento pelo **Mercado Pago**, estorno e nota fiscal.
 É um dos três microsserviços do sistema (com o OS Service e o Execução Service) e participa da **Saga** da Ordem de Serviço.
-Publicado pelo pipeline de CD: cada merge na `homolog` gera uma nova versão em homologação.
+Publicado pelo pipeline de CD: cada merge na **homolog** gera uma nova versão em homologação.
 As URLs REST seguem convenção em inglês; o domínio e esta documentação usam a **Linguagem Ubíqua** em português.
 
 ## Agregados
